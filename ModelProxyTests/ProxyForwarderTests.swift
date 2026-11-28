@@ -177,7 +177,7 @@ struct ProxyForwarderTests {
         let mapped = countTokensTarget(supportsCountTokens: true, isPassthrough: false)
         let passthrough = countTokensTarget(supportsCountTokens: true, isPassthrough: true)
 
-        let vendorHeaders = ProxyForwarder.upstreamHeaders(from: request, target: mapped)
+        let vendorHeaders = ProxyForwarder.upstreamHeaders(from: request, bodyData: Data(), target: mapped)
         #expect(!vendorHeaders.contains(name: "x-claude-code-session-id"))
         #expect(!vendorHeaders.contains(name: "x-claude-code-agent-id"))
         #expect(vendorHeaders["x-api-key"] == ["vendor-key"])
@@ -186,11 +186,29 @@ struct ProxyForwarderTests {
         #expect(vendorHeaders["anthropic-version"] == ["2023-06-01"])
         #expect(vendorHeaders["host"] == ["api.deepseek.com"])
 
-        let passthroughHeaders = ProxyForwarder.upstreamHeaders(from: request, target: passthrough)
+        let passthroughHeaders = ProxyForwarder.upstreamHeaders(from: request, bodyData: Data(), target: passthrough)
         #expect(passthroughHeaders["x-claude-code-session-id"] == ["sess-1"])
         #expect(passthroughHeaders["x-api-key"] == ["client-key"])
         #expect(passthroughHeaders["authorization"] == ["Bearer subscription-fixture"])
         #expect(!passthroughHeaders.contains(name: "x-modelproxy-token"))
+    }
+
+    @Test(arguments: [
+        (#"{"stream":true}"#, "identity"),
+        (#"{"stream":false}"#, "gzip, deflate"),
+        (#"{"input":{"stream":true}}"#, "gzip, deflate"),
+        (#"{"stream":"true"}"#, "gzip, deflate"),
+        (#"{"stream":1}"#, "gzip, deflate"),
+        ("", "gzip, deflate")
+    ])
+    func upstreamCompressionFollowsTheOutgoingStreamFlag(body: String, expectedEncoding: String) {
+        let request: HTTPHeaders = ["Accept-Encoding": "br, gzip, deflate"]
+
+        for isPassthrough in [false, true] {
+            let target = countTokensTarget(supportsCountTokens: true, isPassthrough: isPassthrough)
+            let headers = ProxyForwarder.upstreamHeaders(from: request, bodyData: Data(body.utf8), target: target)
+            #expect(headers["accept-encoding"] == [expectedEncoding])
+        }
     }
 
     @MainActor @Test func localAuthUsesTheConfiguredHeaderAndAllowsLegacyClients() async throws {
@@ -295,9 +313,11 @@ struct ProxyForwarderTests {
             stripsClaudeOnlyRequestFields: true
         )
 
-        #expect(ProxyForwarder.upstreamHeaders(from: request, target: base)["anthropic-beta"] == ["context-management-2025-06-27"])
-        #expect(!ProxyForwarder.upstreamHeaders(from: request, target: stripping).contains(name: "anthropic-beta"))
-        #expect(ProxyForwarder.upstreamHeaders(from: request, target: stripping)["anthropic-version"] == ["2023-06-01"])
+        let baseHeaders = ProxyForwarder.upstreamHeaders(from: request, bodyData: Data(), target: base)
+        let strippingHeaders = ProxyForwarder.upstreamHeaders(from: request, bodyData: Data(), target: stripping)
+        #expect(baseHeaders["anthropic-beta"] == ["context-management-2025-06-27"])
+        #expect(!strippingHeaders.contains(name: "anthropic-beta"))
+        #expect(strippingHeaders["anthropic-version"] == ["2023-06-01"])
     }
 
     @Test func restoredThinkingBlockCountMeasuresOnlyBlocksTheClientDidNotSend() throws {

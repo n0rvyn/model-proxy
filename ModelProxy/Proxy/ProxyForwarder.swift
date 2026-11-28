@@ -783,8 +783,6 @@ enum ProxyForwarder {
         let finalURLString = target.baseURL.trimmingCharacters(in: .init(charactersIn: "/")) + head.uri
         guard URL(string: finalURLString) != nil else { return nil }
 
-        let upstreamHeaders = Self.upstreamHeaders(from: head.headers, target: target)
-
         var bodyData = Self.normalizeToolSchemaPatterns(in: bodyData, isPassthrough: target.isPassthrough)
         if !target.isPassthrough, target.stripsClaudeOnlyRequestFields {
             let stripped = Self.stripClaudeOnlyRequestFields(in: bodyData)
@@ -811,7 +809,7 @@ enum ProxyForwarder {
 
         var upstreamRequest = HTTPClientRequest(url: finalURLString)
         upstreamRequest.method = head.method
-        upstreamRequest.headers = upstreamHeaders
+        upstreamRequest.headers = Self.upstreamHeaders(from: head.headers, bodyData: bodyData, target: target)
         upstreamRequest.body = .bytes(bodyData)
 
         do {
@@ -826,9 +824,17 @@ enum ProxyForwarder {
         }
     }
 
+    private struct StreamingRequest: Decodable {
+        let stream: Bool?
+    }
+
     /// Headers sent upstream: hop-by-hop headers dropped, and for mapped vendors the vendor's key
     /// replaces the client's credentials.
-    static func upstreamHeaders(from requestHeaders: HTTPHeaders, target: RoutingSnapshot.RouteTarget) -> HTTPHeaders {
+    static func upstreamHeaders(
+        from requestHeaders: HTTPHeaders,
+        bodyData: Data,
+        target: RoutingSnapshot.RouteTarget
+    ) -> HTTPHeaders {
         var upstreamHeaders = HTTPHeaders()
         for (name, value) in requestHeaders {
             let lower = name.lowercased()
@@ -838,7 +844,13 @@ enum ProxyForwarder {
             if !target.isPassthrough, target.stripsClaudeOnlyRequestFields, lower == "anthropic-beta" { continue }
             upstreamHeaders.add(name: name, value: value)
         }
-        upstreamHeaders.add(name: "Accept-Encoding", value: "gzip, deflate")
+        // Read the outgoing body so internal Web Search turns that set stream to false keep gzip/deflate.
+        // Repetitive SSE frames can exceed the decompression ratio limit during a legitimate response.
+        // Request identity to avoid aborting those streams after some events have already reached the client.
+        // Keep gzip/deflate for JSON and keep the decompression guard for servers that still send compressed data.
+        // Advertise only these encodings because the upstream decoder cannot handle Brotli.
+        let isStreaming = (try? JSONDecoder().decode(StreamingRequest.self, from: bodyData))?.stream == true
+        upstreamHeaders.add(name: "Accept-Encoding", value: isStreaming ? "identity" : "gzip, deflate")
         if !target.isPassthrough {
             upstreamHeaders.remove(name: "authorization")
             upstreamHeaders.remove(name: "x-api-key")
